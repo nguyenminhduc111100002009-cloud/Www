@@ -1,17 +1,52 @@
-name: Build APK
-on: [push, workflow_dispatch]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: 17 }
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.7' }
-      - run: mkdir -p app/src/main/assets
-      - run: curl -fL -o app/src/main/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-      - run: gradle testDebugUnitTest
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with: { name: HandControl-apk, path: app/build/outputs/apk/debug/*.apk }
+package com.handctrl.app
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+
+// Xoay (và lật gương) khung hình camera vào bộ đệm dùng lại, tránh tạo Bitmap mới mỗi khung gây giật do dọn rác
+class Frames {
+    private val bufs = arrayOfNulls<Bitmap>(3)
+    private var i = 0
+    private val m = Matrix()
+
+    fun make(raw: Bitmap, deg: Int, mirror: Boolean): Bitmap {
+        val swap = deg % 180 != 0
+        val w = if (swap) raw.height else raw.width
+        val h = if (swap) raw.width else raw.height
+        i = (i + 1) % bufs.size
+        var b = bufs[i]
+        if (b == null || b.width != w || b.height != h) { b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); bufs[i] = b }
+        m.reset()
+        m.postTranslate(-raw.width / 2f, -raw.height / 2f)
+        m.postRotate(deg.toFloat())
+        if (mirror) m.postScale(-1f, 1f)
+        m.postTranslate(w / 2f, h / 2f)
+        Canvas(b!!).drawBitmap(raw, m, null)
+        return b
+    }
+}
+
+// Tạo bộ nhận diện bàn tay; dùng chung cho dịch vụ, màn hình ảo và màn hình hiệu chỉnh
+fun createTracker(c: android.content.Context, hands: Int): com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker =
+    com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker.createFromOptions(c,
+        com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker.HandLandmarkerOptions.builder()
+            .setBaseOptions(com.google.mediapipe.tasks.core.BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
+            .setRunningMode(com.google.mediapipe.tasks.vision.core.RunningMode.VIDEO).setNumHands(hands).build())
+
+// Thông báo dễ hiểu khi không nạp được mô hình
+fun modelMessage(e: Exception): String =
+    if (e is java.io.FileNotFoundException || e.message?.contains("hand_landmarker", true) == true)
+        "Thiếu file mô hình hand_landmarker.task trong assets. Hãy build bằng GitHub Actions (tự tải file) hoặc tải về đặt vào app/src/main/assets."
+    else "Lỗi: ${e.message}"
+
+// Tính ngưỡng chụm (vào, nhả) từ các mẫu tỉ lệ ngón cái–trỏ khi chụm và khi mở; null nếu dữ liệu chưa đủ tin cậy
+fun calibrate(pinch: List<Float>, open: List<Float>): Pair<Float, Float>? {
+    if (pinch.size < 15 || open.size < 15) return null
+    fun pct(l: List<Float>, q: Float): Float { val s = l.sorted(); return s[((s.size - 1) * q).toInt()] }
+    val hi = pct(pinch, .85f); val lo = pct(open, .15f)
+    if (lo - hi < 0.1f) return null
+    val inn = (hi + (lo - hi) * .25f).coerceIn(.12f, .45f)
+    val out = (hi + (lo - hi) * .6f).coerceIn(inn + .05f, .8f)
+    return inn to out
+}
